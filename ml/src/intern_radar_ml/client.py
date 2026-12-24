@@ -1,7 +1,7 @@
 """HTTP client for the Convex export/import endpoints (shared-secret auth).
 
-All write-backs go in batches of at most IMPORT_BATCH_MAX records per call,
-and exports are paginated — mirroring the Convex side (PLAN.md D8).
+All write-backs go in batches (JDs: JD_IMPORT_BATCH_MAX records per call,
+embeddings: IMPORT_BATCH_MAX), and exports are paginated — mirroring the Convex side (PLAN.md D8).
 """
 
 from __future__ import annotations
@@ -15,12 +15,19 @@ from typing import Any
 import httpx
 
 IMPORT_BATCH_MAX = 100
+# Convex matches every JD against the keyword dictionaries before it answers,
+# so JD requests stay small enough to finish well inside _TIMEOUT.
+JD_IMPORT_BATCH_MAX = 25
 _RETRIES = 3
 _TIMEOUT = httpx.Timeout(30.0, connect=10.0)
 
 
 class ConvexError(RuntimeError):
     pass
+
+
+class ConvexUnavailableError(ConvexError):
+    """Still a 5xx or transport error after every retry (never a 4xx)."""
 
 
 @dataclass
@@ -54,21 +61,24 @@ class ConvexClient:
         for attempt in range(_RETRIES):
             try:
                 res = self._client.request(method, path, **kwargs)
-                if res.status_code >= 500:
-                    raise ConvexError(f"{method} {path} -> {res.status_code}")
-                if res.status_code >= 400:
-                    raise ConvexError(
-                        f"{method} {path} -> {res.status_code}: {res.text[:500]}"
-                    )
-                return res
-            except (httpx.TransportError, ConvexError) as err:
-                # 4xx is our bug, not transient — don't retry it.
-                if isinstance(err, ConvexError) and "-> 4" in str(err):
-                    raise
+            except httpx.TransportError as err:
                 last = err
-                if attempt < _RETRIES - 1:
-                    time.sleep(2**attempt)
-        raise ConvexError(f"{method} {path} failed after {_RETRIES} tries: {last}")
+            else:
+                if res.status_code < 400:
+                    return res
+                # 5xx bodies carry Convex's request id for the dashboard logs.
+                error = ConvexError(
+                    f"{method} {path} -> {res.status_code}: {res.text[:500]}"
+                )
+                # 4xx is our bug, not transient — don't retry it.
+                if res.status_code < 500:
+                    raise error
+                last = error
+            if attempt < _RETRIES - 1:
+                time.sleep(2**attempt)
+        raise ConvexUnavailableError(
+            f"{method} {path} failed after {_RETRIES} tries: {last!r}"
+        )
 
     def export_pages(self, kind: str) -> Iterator[list[dict[str, Any]]]:
         """Yields pages of export items until the cursor is exhausted."""
@@ -89,8 +99,8 @@ class ConvexClient:
 
     def import_jd(self, items: list[dict[str, Any]]) -> int:
         applied = 0
-        for start in range(0, len(items), IMPORT_BATCH_MAX):
-            batch = items[start : start + IMPORT_BATCH_MAX]
+        for start in range(0, len(items), JD_IMPORT_BATCH_MAX):
+            batch = items[start : start + JD_IMPORT_BATCH_MAX]
             res = self._request("POST", "/ml/import/jd", json={"items": batch})
             applied += res.json().get("applied", 0)
         return applied

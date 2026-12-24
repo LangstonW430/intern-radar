@@ -9,7 +9,7 @@ from typing import Any
 
 import httpx
 
-from ..client import ConvexClient
+from ..client import JD_IMPORT_BATCH_MAX, ConvexClient, ConvexUnavailableError
 from . import ashby, greenhouse, icims, lever, oracle, workday
 from .base import FetchResult, HttpFetcher
 
@@ -39,10 +39,30 @@ def fetch_one(item: dict[str, Any], http: HttpFetcher) -> FetchResult | None:
         return FetchResult.failed(str(err))
 
 
+def _push(
+    client: ConvexClient, results: list[dict[str, Any]], counts: dict[str, int]
+) -> None:
+    """Imports one batch. A batch the backend can't take is logged and counted;
+    its listings stay pending for the next run. 4xx errors propagate."""
+    if not results:
+        return
+    try:
+        client.import_jd(results)
+    except ConvexUnavailableError as err:
+        counts["import_failed"] += len(results)
+        ids = ", ".join(r["listingId"] for r in results)
+        print(f"jd: import of {len(results)} listings failed: {err}\n  listings: {ids}")
+
+
 def run_jd_fetch(client: ConvexClient, http: HttpFetcher | None = None) -> dict[str, int]:
+    """Fetches every pending JD, importing results as it goes.
+
+    `import_failed` counts listings whose result could not be saved, whatever
+    the outcome of the fetch itself; the caller must treat it as a failed run.
+    """
     http = http or HttpFetcher()
     ashby.clear_cache()
-    counts = {"fetched": 0, "failed": 0, "unsupported": 0, "skipped": 0}
+    counts = {"fetched": 0, "failed": 0, "unsupported": 0, "skipped": 0, "import_failed": 0}
 
     for page in client.export_pages("jd_pending"):
         results: list[dict[str, Any]] = []
@@ -63,7 +83,9 @@ def run_jd_fetch(client: ConvexClient, http: HttpFetcher | None = None) -> dict[
             if result.error:
                 payload["jdError"] = result.error
             results.append(payload)
-        if results:
-            client.import_jd(results)
+            if len(results) >= JD_IMPORT_BATCH_MAX:
+                _push(client, results, counts)
+                results = []
+        _push(client, results, counts)
         print(f"jd: {counts}")
     return counts

@@ -3,7 +3,7 @@ import json
 import httpx
 import pytest
 
-from intern_radar_ml.client import ConvexClient, ConvexError
+from intern_radar_ml.client import ConvexClient, ConvexError, ConvexUnavailableError
 
 
 def make_client(handler) -> ConvexClient:
@@ -37,7 +37,7 @@ def test_auth_header_and_pagination():
     assert len(calls) == 2
 
 
-def test_import_batching_caps_at_100():
+def test_jd_import_batching_caps_at_25():
     bodies = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -46,10 +46,10 @@ def test_import_batching_caps_at_100():
         return httpx.Response(200, json={"applied": len(body["items"])})
 
     client = make_client(handler)
-    items = [{"listingId": str(i)} for i in range(250)]
+    items = [{"listingId": str(i)} for i in range(60)]
     applied = client.import_jd(items)
-    assert applied == 250
-    assert [len(b["items"]) for b in bodies] == [100, 100, 50]
+    assert applied == 60
+    assert [len(b["items"]) for b in bodies] == [25, 25, 10]
 
 
 def test_retries_5xx_then_succeeds():
@@ -77,3 +77,26 @@ def test_no_retry_on_4xx():
     with pytest.raises(ConvexError):
         list(client.export_pages("nope"))
     assert len(attempts) == 1
+
+
+def test_embedding_import_batching_caps_at_100():
+    sizes = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        items = json.loads(request.content)["items"]
+        sizes.append(len(items))
+        return httpx.Response(200, json={"applied": len(items)})
+
+    items = [{"listingId": str(i)} for i in range(250)]
+    assert make_client(handler).import_embeddings(items) == 250
+    assert sizes == [100, 100, 50]
+
+
+def test_5xx_error_includes_capped_response_body(monkeypatch):
+    monkeypatch.setattr("intern_radar_ml.client.time.sleep", lambda _: None)
+    client = make_client(
+        lambda _: httpx.Response(500, text="[Request ID: abc]" + "x" * 1000)
+    )
+    with pytest.raises(ConvexUnavailableError, match="Request ID: abc") as info:
+        client.import_jd([{"listingId": "1"}])
+    assert str(info.value).count("x") < 510

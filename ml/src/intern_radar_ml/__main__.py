@@ -26,6 +26,13 @@ def main(argv: list[str] | None = None) -> int:
 
         counts = run_jd_fetch(client)
         print(f"jd: done, {counts}")
+        if counts["import_failed"]:
+            print(
+                f"jd: {counts['import_failed']} results could not be saved; "
+                "those listings stay pending for the next run",
+                file=sys.stderr,
+            )
+            return 1
     return 0
 
 
