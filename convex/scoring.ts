@@ -24,7 +24,12 @@ import {
 } from "./_generated/server";
 import { readKeywordStats } from "./keywordStats";
 
-const SCORE_BATCH = 50;
+// Scoring scans JD text for every profile × listing inside one mutation, and
+// a mutation gets 1 s of user code. The all-profiles batch is smaller because
+// its cost grows with sign-ups; each call also re-reads the profiles and
+// their feedback, so neither goes lower than it needs to.
+const SCORE_BATCH = 10;
+const USER_SCORE_BATCH = 25;
 
 export function toFilterProfile(profile: Doc<"profiles">): FilterableProfile {
   return {
@@ -219,12 +224,12 @@ export const rescoreUser = internalAction({
         isDone: boolean;
         continueCursor: string;
       } = await ctx.runQuery(internal.scoring.listActiveListingIds, { cursor });
-      for (let i = 0; i < page.page.length; i += SCORE_BATCH) {
+      for (let i = 0; i < page.page.length; i += USER_SCORE_BATCH) {
         await ctx.runMutation(internal.scoring.scoreListingsForUsers, {
-          listingIds: page.page.slice(i, i + SCORE_BATCH),
+          listingIds: page.page.slice(i, i + USER_SCORE_BATCH),
           userIds: [userId],
         });
-        scored += Math.min(SCORE_BATCH, page.page.length - i);
+        scored += Math.min(USER_SCORE_BATCH, page.page.length - i);
       }
       if (page.isDone) break;
       cursor = page.continueCursor;

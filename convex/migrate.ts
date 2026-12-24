@@ -289,6 +289,10 @@ export const statusSummary = internalQuery({
   },
 });
 
+// Re-extracting an oversized JD runs the full dictionaries inside the
+// mutation (~100-200 ms each in production, against a 1 s limit).
+const SHRINK_BATCH = 2;
+
 /**
  * One-shot storage shrink (safe to re-run). Inactive listings are stripped
  * immediately (prune.ts does this on a 14-day delay going forward) and their
@@ -308,10 +312,10 @@ export const shrinkListings = internalAction({
         isDone: boolean;
         continueCursor: string;
       } = await ctx.runQuery(internal.migrate.listListingIdsPage, { cursor });
-      for (let i = 0; i < page.page.length; i += 25) {
+      for (let i = 0; i < page.page.length; i += SHRINK_BATCH) {
         const result: { stripped: number; slimmed: number } =
           await ctx.runMutation(internal.migrate.shrinkListingsBatch, {
-            listingIds: page.page.slice(i, i + 25),
+            listingIds: page.page.slice(i, i + SHRINK_BATCH),
           });
         totals.stripped += result.stripped;
         totals.slimmed += result.slimmed;
