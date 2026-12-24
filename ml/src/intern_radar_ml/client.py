@@ -23,6 +23,10 @@ class ConvexError(RuntimeError):
     pass
 
 
+class ConvexServerError(ConvexError):
+    """Convex kept answering 5xx after every retry."""
+
+
 @dataclass
 class ConvexClient:
     base_url: str
@@ -51,11 +55,17 @@ class ConvexClient:
 
     def _request(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
         last: Exception | None = None
+        server_error = False
         for attempt in range(_RETRIES):
             try:
                 res = self._client.request(method, path, **kwargs)
-                if res.status_code >= 500:
-                    raise ConvexError(f"{method} {path} -> {res.status_code}")
+                server_error = res.status_code >= 500
+                if server_error:
+                    # The body carries Convex's request id, which finds the
+                    # real error in the dashboard logs.
+                    raise ConvexError(
+                        f"{method} {path} -> {res.status_code}: {res.text[:300]}"
+                    )
                 if res.status_code >= 400:
                     raise ConvexError(
                         f"{method} {path} -> {res.status_code}: {res.text[:500]}"
@@ -63,12 +73,14 @@ class ConvexClient:
                 return res
             except (httpx.TransportError, ConvexError) as err:
                 # 4xx is our bug, not transient — don't retry it.
-                if isinstance(err, ConvexError) and "-> 4" in str(err):
+                if isinstance(err, ConvexError) and not server_error:
                     raise
                 last = err
+                server_error = server_error and isinstance(err, ConvexError)
                 if attempt < _RETRIES - 1:
                     time.sleep(2**attempt)
-        raise ConvexError(f"{method} {path} failed after {_RETRIES} tries: {last}")
+        error_type = ConvexServerError if server_error else ConvexError
+        raise error_type(f"{method} {path} failed after {_RETRIES} tries: {last}")
 
     def export_pages(self, kind: str) -> Iterator[list[dict[str, Any]]]:
         """Yields pages of export items until the cursor is exhausted."""
@@ -91,9 +103,39 @@ class ConvexClient:
         applied = 0
         for start in range(0, len(items), IMPORT_BATCH_MAX):
             batch = items[start : start + IMPORT_BATCH_MAX]
-            res = self._request("POST", "/ml/import/jd", json={"items": batch})
-            applied += res.json().get("applied", 0)
+            applied += self._import_jd_batch(batch)
         return applied
+
+    def _import_jd_batch(self, batch: list[dict[str, Any]]) -> int:
+        """Imports one batch, halving it when Convex rejects it with a 5xx.
+
+        The import is one transaction, so a single bad record (or a batch over
+        a transaction limit) would otherwise lose every JD in it, every night.
+        A record that fails alone is reported as a failed fetch, which counts
+        toward its attempt cap. If that is rejected too, the backend itself is
+        broken and the error propagates.
+        """
+        try:
+            res = self._request("POST", "/ml/import/jd", json={"items": batch})
+            return res.json().get("applied", 0)
+        except ConvexServerError as err:
+            if len(batch) > 1:
+                print(f"jd import: batch of {len(batch)} rejected, splitting: {err}")
+                mid = len(batch) // 2
+                return self._import_jd_batch(batch[:mid]) + self._import_jd_batch(
+                    batch[mid:]
+                )
+            item = batch[0]
+            if item.get("jdStatus") == "failed":
+                raise
+            print(f"jd import: listing {item['listingId']} rejected: {err}")
+            failed = {
+                "listingId": item["listingId"],
+                "jdStatus": "failed",
+                "jdError": "import rejected by backend",
+            }
+            res = self._request("POST", "/ml/import/jd", json={"items": [failed]})
+            return res.json().get("applied", 0)
 
     def import_embeddings(
         self,
