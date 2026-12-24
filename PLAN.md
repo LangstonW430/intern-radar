@@ -105,7 +105,7 @@ Public endpoints, verified against live Summer 2027 listings:
 - **D5 — term filter.** `terms ∋ "Summer 2027"` exactly; `["N/A"]` excluded.
 - **D6 — JD fetching lives in the GitHub Actions job**, not Convex (owner Change 1). Sources and rules in B8. The old "never scrape Workday" rule is removed.
 - **D7 — no-JD handling** (owner Change 2): JD-dependent features go neutral without a JD; final score is multiplied by `NO_JD_PENALTY` (config, default **0.6**) **after** the model — never a learned weight; UI + digest show "Couldn't read job description".
-- **D8 — bandwidth** (owner Change 3): exports strictly incremental, imports batched ≤ 100 records/call; budget below.
+- **D8 — bandwidth** (owner Change 3): exports strictly incremental, imports batched (JDs ≤ 25 records/call, embeddings ≤ 100); budget below. JD text matching runs in the HTTP action and is written in mutations of ≤ 10 listings (Convex allows a mutation 1 s of user code).
 
 ### A5. Convex database-bandwidth budget (cap: 1 GB/month)
 
@@ -168,7 +168,7 @@ intern-radar/
 ├─ ml/                       # Python 3.12, uv
 │  ├─ pyproject.toml
 │  ├─ src/intern_radar_ml/
-│  │  ├─ client.py           # Convex export/import HTTP client (shared secret, batches ≤100)
+│  │  ├─ client.py           # Convex export/import HTTP client (shared secret, batches: JDs ≤25, embeddings ≤100)
 │  │  ├─ jd/                 # JD fetchers (owner Change 1)
 │  │  │  ├─ base.py          # rate limiter (1 req/2 s/host), UA, backoff, HTML→text cleaner
 │  │  │  ├─ greenhouse.py    # direct + embedded gh_jid token resolution
@@ -204,7 +204,7 @@ intern-radar/
 
 - `SimplifyListing` — the 15 fields in A1; unknown `category`/`sponsorship` values fall back to catch-all + raw preserved; records failing parse are skipped and counted.
 - `ProfileSeed` — mirrors `profile.seed.example.json` (roleCategory enum per D2).
-- ML import payloads — JD batch (`[{listingId, jdStatus, jdSource?, jdText?, jdError?}]`), embeddings batch, model push (weights length must equal `featureNames` length must equal `shared/features.json`). Batches capped at 100 records.
+- ML import payloads — JD batch (`[{listingId, jdStatus, jdSource?, jdText?, jdError?}]`), embeddings batch, model push (weights length must equal `featureNames` length must equal `shared/features.json`). Batches capped at 100 records by the schema; the client sends JDs 25 at a time.
 - ATS response shapes live in Python (pydantic-light dataclasses + tests with recorded fixtures) since fetching moved to the Actions job; Convex only ever receives cleaned text through the JD batch schema.
 
 ### B4. Feature vector (initial, order = vector order)
@@ -250,7 +250,7 @@ Strength→prior: `strong` = 1.0, `soft` = 0.4, `ignore` = 0 (feature emitted bu
 - `GET /ml/export?kind=jd_pending` — listings with `jdStatus = pending` and `jdAttempts < cap`: id, url, atsType, atsRef. Paginated (cursor), ≤ 200/page.
 - `GET /ml/export?kind=embed_pending` — listings where `embeddingVersion` ≠ hash(current text): id, title, company, category, jdText. Paginated.
 - `GET /ml/export?kind=training&since={ts}` — labels/feedback created since cursor + match feature snapshots for them + resumeText if changed + current promoted model metrics. Cursor persisted in `mlSyncState`.
-- `POST /ml/import/jd` — `{ items: [{listingId, jdStatus, jdSource?, jdText?, jdError?}] }`, ≤ 100/call. Cleaned text only — raw HTML never crosses the wire.
+- `POST /ml/import/jd` — `{ items: [{listingId, jdStatus, jdSource?, jdText?, jdError?}] }`, ≤ 100/call accepted, client sends ≤ 25. Text matching happens in the action, writes in mutations of ≤ 10. Cleaned text only — raw HTML never crosses the wire.
 - `POST /ml/import/embeddings` — `{ items: [{listingId, embedding, embeddingVersion}], resumes: [{userId, embedding}] }`, ≤ 100/call.
 - `POST /ml/import/model` — `{ version, featureNames, globalWeights, userWeights, metrics }`; Convex promotes only if `metrics.precisionAt10 >=` current promoted version's.
 - `POST /feedback/redeem` — HMAC-signed email-link token (`FEEDBACK_SIGNING_SECRET`, 14-day expiry, single-use per (token, kind)).
@@ -267,7 +267,7 @@ Trigger path: profile/resume change in Convex → action calls GitHub `repositor
 
 ### B8. ML job (nightly + dispatch) — now owns JD fetching
 
-1. Pull `jd_pending` export. **Fetch JDs**, source priority: Greenhouse (incl. embedded) / Lever / Ashby → Workday CXS → Oracle ORC → iCIMS (HTTP, Playwright fallback). Rules (owner Change 1): per-host rate limit ~1 req/2 s, honest User-Agent, exponential backoff on errors/429; fetch each JD once (re-fetch only when the listing record changed; retry cap via `jdAttempts`); clean to text (entity-decode, tag-strip, whitespace-normalize) — never store/ship raw HTML; every outcome reported as `jdStatus` + `jdSource`/`jdError`; **fail soft** — one bad host never breaks the run. Push back in ≤100-record batches.
+1. Pull `jd_pending` export. **Fetch JDs**, source priority: Greenhouse (incl. embedded) / Lever / Ashby → Workday CXS → Oracle ORC → iCIMS (HTTP, Playwright fallback). Rules (owner Change 1): per-host rate limit ~1 req/2 s, honest User-Agent, exponential backoff on errors/429; fetch each JD once (re-fetch only when the listing record changed; retry cap via `jdAttempts`); clean to text (entity-decode, tag-strip, whitespace-normalize) — never store/ship raw HTML; every outcome reported as `jdStatus` + `jdSource`/`jdError`; **fail soft** — one bad host never breaks the run. Push back every 25 results; a batch that still fails after retries is logged and skipped, and the run exits non-zero.
    - **Probe gate:** before building each of Workday / Oracle / iCIMS, run the prototype against ~20 real listings and report the success rate; **<50% → stop and tell the owner** instead of building it.
 2. Pull `embed_pending`. Embed with bge-small (HF cache in Actions cache); JD text if present else `title + company + category`; `embeddingVersion` = hash of embedded text so JD arrival triggers exactly one re-embed. Push back in batches.
 3. Pull `training` increment. Train global LR (scikit-learn, class-balanced) on labels + feedback (applied/thumbs_up/good → 1, thumbs_down/bad → 0; exploration rows flagged), then per-user LR with L2 toward global (λ scaled by label count), clamp to bounds.
