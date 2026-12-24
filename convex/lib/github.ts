@@ -19,7 +19,15 @@ async function fetchWithTimeout(
       signal: controller.signal,
     });
     if (!res.ok) {
-      throw new Error(`GET ${url} failed with status ${res.status}`);
+      // GitHub answers 403 for both rate limiting and a refused token; the
+      // body and the remaining quota tell them apart.
+      const body = (await res.text().catch(() => "")).slice(0, 300);
+      const remaining = res.headers.get("x-ratelimit-remaining") ?? "unknown";
+      const auth = headers.Authorization ? "token" : "no token";
+      throw new Error(
+        `GET ${url} failed with status ${res.status} ` +
+          `(${auth}, rate limit remaining: ${remaining}): ${body}`,
+      );
     }
     return res;
   } finally {
