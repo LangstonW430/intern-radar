@@ -16,6 +16,7 @@ import { api, internal } from "./_generated/api";
 import type { Id } from "./_generated/dataModel";
 import { httpAction } from "./_generated/server";
 import { auth } from "./auth";
+import { importJdItems } from "./ml";
 
 const requestCodeSchema = z.object({
   email: z.email(),
@@ -175,11 +176,7 @@ http.route({
     if (!parsed.success) {
       return json({ issues: parsed.error.issues }, 400);
     }
-    const result = await ctx.runMutation(
-      internal.ml.importJdBatch,
-      parsed.data,
-    );
-    return json(result);
+    return json(await importJdItems(ctx, parsed.data.items));
   }),
 });
 

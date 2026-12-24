@@ -1,15 +1,19 @@
 import { paginationOptsValidator } from "convex/server";
 import { v } from "convex/values";
 import { buildJdExtract, JD_EXTRACT_VERSION } from "../lib/jdExtract";
-import { trimJdText } from "../lib/jdTrim";
+import {
+  JD_WRITE_BATCH,
+  prepareJdItems,
+  type RawJdItem,
+} from "../lib/jdImport";
 import { embedFeatureEnabled } from "../lib/scoringConfig";
-import { extractKeywords, VOCABULARY_VERSION } from "../lib/vocabulary";
 import { internal } from "./_generated/api";
 import type { Id } from "./_generated/dataModel";
 import {
   internalAction,
   internalMutation,
   internalQuery,
+  type ActionCtx,
 } from "./_generated/server";
 import {
   applyStatsTransitions,
@@ -99,23 +103,71 @@ export const exportJdTexts = internalQuery({
   },
 });
 
+/** Current titles for a JD import; invalid and deleted ids are left out. */
+export const getListingTitles = internalQuery({
+  args: { listingIds: v.array(v.string()) },
+  handler: async (ctx, { listingIds }): Promise<Record<string, string>> => {
+    const titles: Record<string, string> = {};
+    for (const rawId of listingIds) {
+      const id = ctx.db.normalizeId("listings", rawId);
+      const listing = id ? await ctx.db.get(id) : null;
+      if (listing) titles[rawId] = listing.title;
+    }
+    return titles;
+  },
+});
+
+/** Runs a JD import from an action: all text matching happens here, then the
+ * results are written in small transactions. Safe to retry after a partial
+ * failure (see prepareJdItems for the one non-idempotent write). */
+export async function importJdItems(
+  ctx: ActionCtx,
+  items: RawJdItem[],
+): Promise<{ applied: number }> {
+  const listingIds = items
+    .filter((i) => i.jdStatus === "fetched")
+    .map((i) => i.listingId);
+  const titles: Record<string, string> =
+    listingIds.length > 0
+      ? await ctx.runQuery(internal.ml.getListingTitles, { listingIds })
+      : {};
+  const prepared = prepareJdItems(items, titles);
+  let applied = 0;
+  for (let i = 0; i < prepared.length; i += JD_WRITE_BATCH) {
+    const result: { applied: number } = await ctx.runMutation(
+      internal.ml.importJdBatch,
+      { items: prepared.slice(i, i + JD_WRITE_BATCH) },
+    );
+    applied += result.applied;
+  }
+  return { applied };
+}
+
+/** Writes prepared JD results. No text matching here: user code in a
+ * mutation is limited to 1 s (importJdItems does that work). */
 export const importJdBatch = internalMutation({
   args: {
     items: v.array(
-      v.object({
-        listingId: v.string(),
-        jdStatus: v.union(
-          v.literal("fetched"),
-          v.literal("failed"),
-          v.literal("unsupported"),
-        ),
-        jdSource: v.optional(v.string()),
-        jdText: v.optional(v.string()),
-        jdError: v.optional(v.string()),
-      }),
+      v.union(
+        v.object({
+          jdStatus: v.literal("fetched"),
+          listingId: v.string(),
+          title: v.string(),
+          jdSource: v.optional(v.string()),
+          jdText: v.optional(v.string()),
+          jdExtract: v.optional(v.any()),
+          keywords: v.record(v.string(), v.float64()),
+          keywordsVersion: v.number(),
+        }),
+        v.object({
+          jdStatus: v.union(v.literal("failed"), v.literal("unsupported")),
+          listingId: v.string(),
+          jdError: v.optional(v.string()),
+        }),
+      ),
     ),
   },
-  handler: async (ctx, { items }) => {
+  handler: async (ctx, { items }): Promise<{ applied: number }> => {
     const now = Date.now();
     let applied = 0;
     const rescore: Id<"listings">[] = [];
@@ -126,33 +178,34 @@ export const importJdBatch = internalMutation({
       const listing = await ctx.db.get(id);
       if (!listing) continue;
       if (item.jdStatus === "fetched") {
-        // Capped at JD_MAX_CHARS: the text is the largest field per listing.
-        const jdText = item.jdText ? trimJdText(item.jdText) : undefined;
-        const keywords = extractKeywords(listing.title, jdText ?? null);
+        // Ingest renamed the listing after the keywords were computed; leave
+        // it pending so the next run redoes them.
+        if (listing.title !== item.title) continue;
         transitions.push({
           before: listingContribution(listing),
           after: {
             contributes: listing.active,
-            keywordIds: Object.keys(keywords),
+            keywordIds: Object.keys(item.keywords),
           },
         });
         await ctx.db.patch(id, {
           jdStatus: "fetched",
           jdSource: item.jdSource,
-          jdText,
-          jdExtract: jdText ? buildJdExtract(jdText) : undefined,
+          jdText: item.jdText,
+          jdExtract: item.jdExtract,
           jdFetchedAt: now,
           jdError: undefined,
-          keywords,
-          keywordsVersion: VOCABULARY_VERSION,
+          keywords: item.keywords,
+          keywordsVersion: item.keywordsVersion,
           // The embedding text just changed from title-only to full JD.
           embedPending: true,
         });
         rescore.push(id);
       } else if (item.jdStatus === "failed") {
+        const jdAttempts = listing.jdAttempts + 1;
         await ctx.db.patch(id, {
-          jdStatus: listing.jdAttempts + 1 >= 5 ? "failed" : "pending",
-          jdAttempts: listing.jdAttempts + 1,
+          jdStatus: jdAttempts >= MAX_JD_ATTEMPTS ? "failed" : "pending",
+          jdAttempts,
           jdError: item.jdError,
           jdFetchedAt: now,
         });
@@ -165,6 +218,7 @@ export const importJdBatch = internalMutation({
       applied++;
     }
     await applyStatsTransitions(ctx, transitions);
+    // At most JD_WRITE_BATCH listings: scoring scans JD text per profile.
     if (rescore.length > 0) {
       await ctx.scheduler.runAfter(0, internal.scoring.scoreListingsForUsers, {
         listingIds: rescore,
