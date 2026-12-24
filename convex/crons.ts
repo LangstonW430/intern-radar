@@ -23,4 +23,14 @@ crons.daily(
   {},
 );
 
+// Stored scores bake in the age penalty as of scoring time; this re-applies
+// it as listings age (see aging.ts). Weekly, not daily: each run reads and
+// rewrites thousands of matches per user, against 1 GB/month of free I/O.
+crons.weekly(
+  "refresh aged match scores",
+  { dayOfWeek: "monday", hourUTC: 9, minuteUTC: 45 },
+  internal.aging.refreshAgedScores,
+  {},
+);
+
 export default crons;
